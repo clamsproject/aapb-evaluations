@@ -1,6 +1,7 @@
 import collections
 import json
 import sys
+import warnings
 from pathlib import Path
 from typing import Any, Union, Tuple, Dict
 
@@ -50,46 +51,18 @@ class KeyedInformationExtractionEvaluator(TextRecognitionEvaluator):
 
         return {(row['start'], row['end']): row['keyed-information'] for _, row in df.iterrows()}
 
-    def _read_pred(self, pred_file: Union[str, Path], gold, **kwargs) -> Any:
-        f = open(pred_file, 'r')
-        mmif_str = f.read()
-        f.close()
-        data = Mmif(mmif_str)
-        cand_views = data.get_all_views_contain(
-            DocumentTypes.TextDocument, AnnotationTypes.Alignment)
-        if not cand_views:
-            raise Exception("No TR view found in the MMIF file. A TR view should contain TextDocument and Alignment annotations")
-        # pick the FIRST
-        tr_view = cand_views[0]
-        # get chyron parsed view
-        # TODO (ledibr @ 7/21/25): correctly raise an exception if not found
-        text_views = data.get_all_views_contain(DocumentTypes.TextDocument)
-        hcu_view = text_views[-1]
-        hcu_texts = {}
-        for doc in hcu_view.get_annotations(DocumentTypes.TextDocument):
-            # when TR and KIE are the different views from different pipeline components,
-            # we expect `origin` prop in KIE TD, and the `origin` TD is the one from TR view
-            # which is aligned to a time point
-            # if TR and KIE are the same view, the KIE TD itself is aligned to a time point
-            timestamp_source = doc.get_property('origin', doc.id)
-            try:
-                hcu_texts[timestamp_source] = json.loads(doc.text_value)
-            except:
-                print(f"Error: {doc.text_value} is not a valid JSON string")
-                hcu_texts[timestamp_source] = {"name-as-written": "", "name-normalized": "", "attributes": []}
-        # NOTE that we're also dealing with video scenario
-        fps = next(doc.get_property('fps') for doc in data.documents if doc.get_property('fps'))
-        preds = {}
-        for td in tr_view.get_annotations(DocumentTypes.TextDocument):
-            for ali in td.get_all_aligned():
-                # TD is aligned directly to the representative frame, 
-                # while sub-structures (paragraph, sents, tokens) can be aligned to individual bounding boxes
-                if ali.at_type == AnnotationTypes.TimePoint:
-                    in_unit = 'milliseconds' if 'timeunit' not in ali.properties else ali.get_property('timeunit')
-                    timestamp = tuh.convert(data.get_start(ali), in_unit, 'milliseconds', fps)
-                    # link the timestamp and correct text value by original doc id
-                    preds[timestamp] = hcu_texts[td.id]
-        return preds, gold
+    def _parse_pred_text(self, text: str) -> Any:
+        """
+        KIE TDs (the last TD view, with provenance to the OCR TDs or the
+        frames, see `TextRecognitionEvaluator._read_pred`) hold JSON
+        dictionaries. An unparsable text becomes a dictionary of empty
+        values.
+        """
+        try:
+            return json.loads(text)
+        except ValueError:
+            warnings.warn(f"not a valid JSON string: {text!r}", RuntimeWarning)
+            return {"name-as-written": "", "name-normalized": "", "attributes": []}
 
     @staticmethod
     def _aggregate_cers(cased_cers, uncased_cers):

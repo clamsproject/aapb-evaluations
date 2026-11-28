@@ -1,6 +1,7 @@
 import base64
 import collections
 import sys
+import warnings
 from pathlib import Path
 from typing import Any, Union, Tuple, Dict
 
@@ -104,39 +105,76 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
 
     def _read_pred(self, pred_file: Union[str, Path], gold, **kwargs) -> Any:
         """
-        Assuming a video OCR scenario where 
-        1. TR ran on a specific time point (extracted still image)
+        Assuming a video OCR scenario where
+        1. TR ran on specific time points (extracted still images)
         1. TR results are stored as `TextDocument` (and ignore all other "sub" types such as `Paragraph`, `Sentence`, `Token`)
-        1. TR results are `Aligned` to `BoundingBox` annotations (and bbox has temporal information)
-        
+        1. the time point of a `TextDocument` is given by its `origins` property (newer apps, e.g., VLM captioners) or by its `Alignment` to a `TimePoint` (older OCR apps)
+
         # TODO (krim @ 5/1/25): image OCR scenario for the future?
-        
+
         :return: (a dict from int (millisecond) to TR result text, gold as-is)
         """
-        f = open(pred_file, 'r')
-        mmif_str = f.read()
-        f.close()
-        data = Mmif(mmif_str)
+        data = Mmif(Path(pred_file).read_text())
         # NOTE that we're also dealing with video scenario
-        fps = next(doc.get_property('fps') for doc in data.documents if doc.get_property('fps'))
+        fps = next((doc.get_property('fps') for doc in data.documents if doc.get_property('fps')), None)
         preds = {}
-        # start from the end 
-        found_tr_view = False
+        # use the last view that has TextDocuments grounded to time points
         for td_view in reversed(data.get_all_views_contain(DocumentTypes.TextDocument)):
-            if found_tr_view:
-                # we already found the TR view, so we can stop
-                break
             for td in td_view.get_annotations(DocumentTypes.TextDocument):
-                for ali in td.get_all_aligned():
-                    # TD is aligned directly to the representative frame, 
-                    # while sub-structures (paragraph, sents, tokens) can be aligned to individual bounding boxes
-                    if ali.at_type == AnnotationTypes.TimePoint:
-                        found_tr_view = True
-                        in_unit = 'milliseconds' if 'timeunit' not in ali.properties else ali.get_property('timeunit')
-                        preds[tuh.convert(data.get_start(ali), in_unit, 'milliseconds', fps)] = td.text_value
+                tps = self._get_source_timepoints(data, td)
+                if not tps:
+                    continue
+                if len(tps) > 1:
+                    warnings.warn(f'{td.long_id} in {pred_file} has {len(tps)} source time points; using the first one only', RuntimeWarning)
+                tp = tps[0]
+                in_unit = tp.get_property('timeUnit', 'milliseconds')
+                ms = tuh.convert(data.get_start(tp), in_unit, 'milliseconds', fps)
+                preds[ms] = self._parse_pred_text(td.text_value)
+            if preds:
+                break
         if not preds:
-            raise Exception("No TR view found in the MMIF file. A TR view should contain TextDocument with Alignment to TimePoint annotation.")
+            raise Exception("No TR view found in the MMIF file. A TR view should contain TextDocument with `origins` (or legacy `origin`) or Alignment to TimePoint annotations.")
         return preds, gold
+
+    def _parse_pred_text(self, text: str) -> Any:
+        """
+        Turns the text of a predicted `TextDocument` into the value to
+        compare with the gold; the text itself, here.
+        """
+        return text
+
+    @classmethod
+    def _get_source_timepoints(cls, data: Mmif, ann, _seen=None) -> list:
+        """
+        Returns the `TimePoint` annotations an annotation (typically a
+        `TextDocument`) was derived from, following provenance step by step:
+
+        1. `origins` (a list of IDs), or the legacy `origin` (a single ID),
+           is followed recursively until it reaches `TimePoint`s; e.g., a
+           KIE TD -> its source OCR TD -> the OCR TD's `TimePoint`.
+        1. without either property, the annotation's `Alignment`s to
+           `TimePoint`s are used (legacy OCR apps). Sub-structures such as
+           paragraphs, sentences and tokens can be aligned to individual
+           bounding boxes, but a TD itself is grounded to the
+           representative frame.
+        """
+        seen = set() if _seen is None else _seen
+        if ann.long_id in seen:
+            return []
+        seen.add(ann.long_id)
+        if ann.at_type == AnnotationTypes.TimePoint:
+            return [ann]
+        origins = ann.get_property('origins', None) \
+            or ann.get_property('origin', None)
+        if not origins:
+            return [a for a in ann.get_all_aligned()
+                    if a.at_type == AnnotationTypes.TimePoint]
+        if isinstance(origins, str):
+            origins = [origins]
+        tps = []
+        for origin in origins:
+            tps.extend(cls._get_source_timepoints(data, data[origin], seen))
+        return tps
 
     def _compare_pair(self, guid: str, gold: Any, pred: Any) -> Any:
         """
