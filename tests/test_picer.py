@@ -1,6 +1,6 @@
 import unittest
 
-from common.metrics import cer, picer_counts
+from common.metrics import cer, map_keys, picer_counts
 
 
 class TestPicerCounts(unittest.TestCase):
@@ -47,6 +47,37 @@ class TestPicerCounts(unittest.TestCase):
 
     def test_empty_prediction(self):
         self.assertEqual(picer_counts(['abc', 'de'], [], True), (5, 5))
+
+
+class TestMapKeys(unittest.TestCase):
+
+    def test_swapped_keys_are_mapped_back(self):
+        frames = [({'first': ['Smith'], 'last': ['John']},
+                   {'first': ['John'], 'last': ['Smith']})]
+        self.assertEqual(map_keys(frames), {'first': 'last', 'last': 'first'})
+
+    def test_correct_keys_keep_their_names(self):
+        frames = [({'director': ['Sheehan'], 'producer': ['Hatch']},
+                   {'director': ['Sheehan'], 'producer': ['Hatch']})]
+        self.assertEqual(map_keys(frames),
+                         {'director': 'director', 'producer': 'producer'})
+
+    def test_mapping_is_one_to_one_over_the_corpus(self):
+        # `producer` is used for directors twice and for a producer once:
+        # it maps to `director`, and the producer frame stays wrong
+        frames = [({'director': ['Sheehan']}, {'producer': ['Sheehan']}),
+                  ({'director': ['Kim']}, {'producer': ['Kim']}),
+                  ({'producer': ['Hatch']}, {'producer': ['Hatch']})]
+        self.assertEqual(map_keys(frames), {'producer': 'director'})
+
+    def test_values_of_different_frames_are_not_compared(self):
+        # same strings, but never in the same frame: no reason to map
+        frames = [({'director': ['Sheehan']}, {}),
+                  ({}, {'cast': ['Sheehan']})]
+        self.assertEqual(map_keys(frames), {})
+
+    def test_no_keys(self):
+        self.assertEqual(map_keys([({}, {})]), {})
 
 
 if __name__ == '__main__':

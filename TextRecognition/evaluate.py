@@ -1,5 +1,6 @@
 import base64
 import collections
+import io
 import json
 import sys
 import warnings
@@ -13,7 +14,7 @@ from mmif.utils import timeunit_helper as tuh
 
 from common import ClamsAAPBEvaluationTask
 from common.helpers import find_range_index, pair_intervals
-from common.metrics import cer, picer_counts
+from common.metrics import cer, map_keys, picer_counts
 
 
 class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
@@ -43,6 +44,17 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
     precision and recall. piCER of a key is the total number of edits
     divided by the total gold length over all frames where the gold has
     that key (micro average); the `*` key pools all keys.
+
+    piCER per key also counts a value read correctly but put under the
+    wrong key (e.g., a series title given as a program title) as wrong.
+    The `*mapped` row tells the two apart, as the speaker mapping of
+    diarization error rate does: it pools all keys after renaming the
+    predicted keys by one one-to-one key mapping over the whole data set,
+    the one that minimizes the total edits, where only values of the same
+    frame are compared. The difference between `*` and `*mapped` is the
+    cost of consistent key confusion. The mapping, and a matrix of how
+    often the value of a gold key appears under each predicted key, are in
+    the "Confusion Matrix" section.
 
     Predictions are matched to gold frames by time. A gold frame covers
     the interval [at, at+1) when annotated at a time point, or [start, end)
@@ -98,6 +110,12 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
         self._pred_span = pred_span
         super().__init__(batchname, **kwargs)
         self._eval_config = {'mode': mode, 'pred-span': pred_span}
+        # keyed mode: (gold, pred) dicts from key to a list of values, one
+        # per gold frame, for the key mapping
+        self._keyed_frames = []
+        self._key_mapping = {}
+        # the key mapping section is written in place of a confusion matrix
+        self._do_cf = mode == 'keyed'
         # guid -> (gold frames, predicted frames, matched gold frames)
         self._frame_counts = {}
         self._source_images_loc = kwargs.get('source_images_loc')
@@ -366,6 +384,10 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
                 guid, gold, pred, missing={}):
             frame_cs, frame_ci = self._compare_keyed_frame(
                 counts, gold_datum, pred_datum)
+            self._keyed_frames.append((
+                {k: self._as_items(v) for k, v in gold_datum.items()},
+                {k: self._as_items(v, drop_no_text=True)
+                 for k, v in pred_datum.items()}))
             if self._do_sbs:
                 self._add_sbs_row(guid, len(gold), pred_range, gold_range[0],
                                   gold_datum, pred_datum, frame_cs, frame_ci)
@@ -464,9 +486,43 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
 
     def write_confusion_matrix(self):
         """
-        Not applicable to CER-based evaluation; returns an empty string.
+        In `keyed` mode, writes the key mapping used for the `*mapped`
+        row, and a matrix of gold keys (rows) against predicted keys
+        (columns): the number of frames where the gold key's values appear
+        under the predicted key (uncased piCER of at most 0.5). Not
+        applicable to `verbatim` mode; returns an empty string there.
         """
-        return ''
+        if self._mode != 'keyed' or not self._keyed_frames:
+            return ''
+        frames = self._keyed_frames
+        gold_keys = sorted({k for g, _ in frames for k, v in g.items() if v})
+        pred_keys = sorted({k for _, p in frames for k, v in p.items() if v})
+        out = io.StringIO()
+        out.write('### Key mapping\n\n'
+                  'Predicted keys renamed for the `*mapped` row; a '
+                  'predicted key not listed is left unmapped.\n\n'
+                  '| predicted key | gold key |\n|---|---|\n')
+        for p in pred_keys:
+            if p in self._key_mapping:
+                g = self._key_mapping[p]
+                out.write(f'| {p} | {g if g == p else f"**{g}**"} |\n')
+        matrix = pd.DataFrame(0, index=gold_keys, columns=pred_keys)
+        for gold_datum, pred_datum in frames:
+            for g in gold_keys:
+                for p in pred_keys:
+                    gold_items, pred_items = gold_datum.get(g), \
+                        pred_datum.get(p)
+                    if not gold_items or not pred_items:
+                        continue
+                    edits, n = picer_counts(gold_items, pred_items, False)
+                    if edits <= n / 2:
+                        matrix.loc[g, p] += 1
+        out.write('\n### Key matrix\n\nFrames where the values of the gold '
+                  'key (row) appear under the predicted key (column), with '
+                  'uncased piCER of at most 0.5.\n\n')
+        out.write(matrix.to_markdown())
+        out.write('\n')
+        return out.getvalue()
 
     def read_errors(self):
         """
@@ -541,6 +597,15 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
                         + frame_totals + [total_status])
             pooled.update(c)
         rows.append(['TOTAL', '*'] + self._keyed_scores(pooled)
+                    + frame_totals + [total_status])
+        self._key_mapping = map_keys(self._keyed_frames)
+        mapped = collections.defaultdict(collections.Counter)
+        for gold_datum, pred_datum in self._keyed_frames:
+            self._compare_keyed_frame(mapped, gold_datum, {
+                self._key_mapping.get(k, f'{k} (unmapped)'): v
+                for k, v in pred_datum.items()})
+        pooled = sum(mapped.values(), collections.Counter())
+        rows.append(['TOTAL', '*mapped'] + self._keyed_scores(pooled)
                     + frame_totals + [total_status])
         df = pd.DataFrame(rows, columns=['GUID', 'key'] + score_cols
                           + count_cols + ['status'])

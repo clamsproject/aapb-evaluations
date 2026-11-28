@@ -79,6 +79,52 @@ def picer_counts(gold_items, pred_items, exact_case):
     return edits, sum(gold_lens)
 
 
+def map_keys(frames, exact_case=True):
+    """
+    Finds one corpus-wide, one-to-one mapping from predicted keys to gold
+    keys of keyed information that minimizes the total piCER edits, like
+    the speaker mapping of diarization error rate.
+
+    The cost of mapping a predicted key to a gold key sums, over the
+    frames, the piCER edits between the gold key's values and the
+    predicted key's values of the same frame; values of different frames
+    are never compared. A key left unmapped costs the length of all its
+    values (deleted gold values, or inserted predicted values). On a tie,
+    a key keeps its own name, and a key is left unmapped rather than
+    mapped to another name for no gain.
+
+    :param frames: ``(gold, pred)`` pairs of dicts from key to a list of
+        non-empty strings, one pair per matched frame
+    :return: a dict from predicted key to gold key, for the mapped keys
+    """
+    gold_keys = sorted({k for gold, _ in frames for k, v in gold.items() if v})
+    pred_keys = sorted({k for _, pred in frames for k, v in pred.items() if v})
+    n_gold, n_pred = len(gold_keys), len(pred_keys)
+    if not n_gold or not n_pred:
+        return {}
+    # rows: gold keys, then a "no gold key" row per predicted key;
+    # columns: predicted keys, then a "no predicted key" column per gold key
+    unreachable = float('inf')
+    costs = numpy.full((n_gold + n_pred, n_pred + n_gold), unreachable)
+    costs[n_gold:, n_pred:] = 0
+    for i, g in enumerate(gold_keys):
+        costs[i, n_pred + i] = sum(len(v.strip()) for gold, _ in frames
+                                   for v in gold.get(g, []))
+        for j, p in enumerate(pred_keys):
+            costs[i, j] = sum(
+                picer_counts(gold.get(g, []), pred.get(p, []), exact_case)[0]
+                for gold, pred in frames if gold.get(g) or pred.get(p))
+            # tie-breaks, below one edit: keep the own name, and do not
+            # rename a key for no gain
+            costs[i, j] += -0.5 if g == p else 0.25
+    for j, p in enumerate(pred_keys):
+        costs[n_gold + j, j] = sum(len(v.strip()) for _, pred in frames
+                                   for v in pred.get(p, []))
+    rows, cols = linear_sum_assignment(costs)
+    return {pred_keys[c]: gold_keys[r] for r, c in zip(rows, cols)
+            if r < n_gold and c < n_pred}
+
+
 def precision_recall_fscore(y_true, y_pred, **kwargs):
     """
     Wrapper for sklearn.metrics.precision_recall_fscore_support
