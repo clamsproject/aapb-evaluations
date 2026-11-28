@@ -1,5 +1,6 @@
 import base64
 import collections
+import sys
 from pathlib import Path
 from typing import Any, Union, Tuple, Dict
 
@@ -24,10 +25,11 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
     1. For CER, the lower the value, the better the performance.
     1. CER can be more that 100%, although it sounds strange. 
     
-    (When this evaluator could not find any matching pairs between a gold 
-    and a prediction, it will return -1 for CER values.)
-    (When this evaluator could not find any predictions at all for a GUID, 
-    it will return False for CER values.)
+    For each GUID, the results list the number of gold frames, predicted
+    frames, and gold frames matched by a prediction, with a status: `ok`,
+    `no-match` (no prediction matched any gold frame), or `read-error` (the
+    prediction MMIF could not be read). CER values are filled in only for
+    `ok` GUIDs, and the average is taken over the `ok` GUIDs.
 
     General information on TR evaluation can be found https://en.wikipedia.org/wiki/Optical_character_recognition#Accuracy
     And more details on the edit distance (Levenshtein algorithm) can be found https://en.wikipedia.org/wiki/Levenshtein_distance
@@ -37,6 +39,8 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
     def __init__(self, batchname: str, **kwargs):
 
         super().__init__(batchname, **kwargs)
+        # guid -> (gold frames, predicted frames, matched gold frames)
+        self._frame_counts = {}
         self._source_images_loc = kwargs.get('source_images_loc')
         if self._source_images_loc is not None:
             self._source_image_timestamps = collections.defaultdict(dict)
@@ -140,6 +144,7 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
         """
         cased_cers = []
         uncased_cers = []
+        matched = set()  # indices of gold ranges matched by a prediction
         # keys of the gold dict is (s, e) range, extract and sort by the start
         gold_ranges = sorted(list(gold.keys()), key=lambda x: x[0])
         for i, (pred_tp, pred_datum) in enumerate(pred.items()):
@@ -156,6 +161,7 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
             # print(f'comparing\n---\n{pred_str}\n===\n{gold_str}\n---')
             if not gold_datum: # found an instance of null keyed information 8/18/25
                 continue
+            matched.add(range_idx)
             cs_cer, ci_cer = self._compute_cer(gold_datum, pred_datum)
             # print(f'CER cased: {cs_cers}, uncased: {ci_cers}\n\n')
             if self._do_sbs:
@@ -178,6 +184,8 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
                 self._sbs.loc[len(self._sbs)] = row
             cased_cers.append(cs_cer)
             uncased_cers.append(ci_cer)
+        n_gold = sum(1 for datum in gold.values() if datum)
+        self._frame_counts[guid] = (n_gold, len(pred), len(matched))
         if len(cased_cers) == 0:
             return -1, -1
         return self._aggregate_cers(cased_cers, uncased_cers)
@@ -206,25 +214,48 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
         """
         raise NotImplementedError("Comparing all golds and preds is not implemented. ")
 
-    def _finalize_results(self):
-        cols = 'GUID mean-CER-cased mean-CER-uncased'.split()
+    def write_confusion_matrix(self):
+        """
+        Not applicable to CER-based evaluation; returns an empty string.
+        """
+        return ''
 
-        # create a DataFrame from the calculations
-        ress = []
+    def read_errors(self):
+        """
+        Returns GUIDs whose prediction file was found but could not be read.
+        """
+        return [guid for guid, res in self._calculations.items()
+                if res is False]
+
+    def _finalize_results(self):
+        cer_cols = ['GUID', 'mean-CER-cased', 'mean-CER-uncased']
+        count_cols = ['gold-frames', 'pred-frames', 'matched-frames']
+        rows = []
         for guid, results in self._calculations.items():
-            if not results:
-                # when pred file was not properly read, we set the results to False
-                ress.append([guid, False, False])
+            if results is False:
+                # the pred file is there but could not be read
+                gold = self._read_gold(self.pairs[guid][0])
+                n_gold = sum(1 for datum in gold.values() if datum)
+                rows.append([guid, None, None, n_gold, 0, 0, 'read-error'])
+                continue
+            counts = list(self._frame_counts[guid])
+            if counts[2] == 0:
+                rows.append([guid, None, None] + counts + ['no-match'])
             else:
-                ress.append([guid] + list(results))
-        df = pd.DataFrame(ress, columns=cols)
-        # then add the average row, ignoring negative values
-        df.loc[len(df)] = self._average_results_over_guids(df)
+                rows.append([guid] + list(results) + counts + ['ok'])
+        df = pd.DataFrame(rows, columns=cer_cols + count_cols + ['status'])
+        # average CERs over the `ok` GUIDs, sum the frame counts
+        ok = df[df['status'] == 'ok']
+        average = self._average_results_over_guids(ok[cer_cols])
+        average += [df[col].sum() for col in count_cols]
+        average += [f'{len(ok)} of {len(df)} ok']
+        df.loc[len(df)] = average
         self._results = df.to_csv(index=False, sep=',', header=True)
-    
+
     @staticmethod
     def _average_results_over_guids(results: pd.DataFrame):
-        return ['Average'] + [results[results[col] > 0][col].mean() for col in results.columns[1:]]
+        return ['Average'] + [pd.to_numeric(results[col]).mean()
+                              for col in results.columns[1:]]
         
     def write_side_by_side_view(self):
         if self._do_sbs:
@@ -268,3 +299,7 @@ if __name__ == "__main__":
     evaluator.calculate_metrics(by_guid=True)
     report = evaluator.write_report()
     args.export.write(report.getvalue())
+    errors = evaluator.read_errors()
+    if errors:
+        sys.exit(f'{len(errors)} prediction file(s) could not be read: '
+                 + ', '.join(errors))

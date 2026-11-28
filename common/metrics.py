@@ -27,13 +27,13 @@ def casing_text(text, ignore_case):
 def wer(pred_text, gold_text, exact_case):
     pred = casing_text(pred_text, not exact_case)
     gold = casing_text(gold_text, not exact_case)
-    return jiwer.wer(pred, gold)
+    return jiwer.wer(reference=gold, hypothesis=pred)
 
 
 def cer(pred_text, gold_text, exact_case):
     pred = casing_text(pred_text, not exact_case)
     gold = casing_text(gold_text, not exact_case)
-    return jiwer.cer(pred, gold)
+    return jiwer.cer(reference=gold, hypothesis=pred)
 
 
 def precision_recall_fscore(y_true, y_pred, **kwargs):

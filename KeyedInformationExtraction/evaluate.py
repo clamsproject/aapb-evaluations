@@ -1,5 +1,6 @@
 import collections
 import json
+import sys
 from pathlib import Path
 from typing import Any, Union, Tuple, Dict
 
@@ -153,8 +154,8 @@ class KeyedInformationExtractionEvaluator(TextRecognitionEvaluator):
         average_lists = []
 
         for col in results.columns[1:]:
-            col_df = pd.DataFrame(results[results[col] != False][col].tolist())
-            col_avg = [col_df[col_df[c] > 0][c].mean() for c in col_df.columns]
+            col_df = pd.DataFrame(results[col].tolist())
+            col_avg = [col_df[c].mean() for c in col_df.columns]
             average_lists.append(col_avg)
         return ['Average'] + average_lists
 
@@ -169,3 +170,7 @@ if __name__ == "__main__":
     evaluator.calculate_metrics(by_guid=True)
     report = evaluator.write_report()
     args.export.write(report.getvalue())
+    errors = evaluator.read_errors()
+    if errors:
+        sys.exit(f'{len(errors)} prediction file(s) could not be read: '
+                 + ', '.join(errors))

@@ -7,6 +7,8 @@ requests
 # data processing
 numpy
 pandas
+# for pandas `to_markdown()` in reports
+tabulate
 scikit-learn
 opencv-python
 
