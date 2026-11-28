@@ -12,7 +12,7 @@ from mmif import AnnotationTypes, DocumentTypes, Mmif
 from mmif.utils import timeunit_helper as tuh
 
 from common import ClamsAAPBEvaluationTask
-from common.helpers import find_range_index
+from common.helpers import find_range_index, pair_intervals
 from common.metrics import cer, picer_counts
 
 
@@ -44,12 +44,22 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
     divided by the total gold length over all frames where the gold has
     that key (micro average); the `*` key pools all keys.
 
+    Predictions are matched to gold frames by time. A gold frame covers
+    the interval [at, at+1) when annotated at a time point, or [start, end)
+    when annotated over an interval. A prediction covers the time point of
+    the frame it was read from (`--pred-span point`, the default), or the
+    span of the TimeFrame that frame represents (`--pred-span timeframe`),
+    for predictions from another frame sampling than the gold, e.g., one
+    representative frame per TimeFrame. Both intervals are widened by 10 ms
+    at each end, and gold frames and predictions whose intervals overlap
+    are paired one to one, the longest overlap first and then the closest
+    midpoints. A prediction paired with no gold frame is not scored.
+
     For each GUID, the results list the number of gold frames, predicted
     frames, and gold frames matched by a prediction, with a status: `ok`,
     `no-match` (no prediction matched any gold frame; often a sign that the
-    predictions come from other frames than the gold, e.g., from another
-    frame sampling), or `read-error` (the prediction MMIF could not be
-    read). A gold frame without a matching prediction counts as missed: as
+    predictions come from other frames than the gold, see `--pred-span`),
+    or `read-error` (the prediction MMIF could not be read). A gold frame without a matching prediction counts as missed: as
     an empty prediction (CER 100%) in `verbatim` mode, and with all its gold
     keys missed in `keyed` mode. Scores are left empty only for
     `read-error` GUIDs. In `verbatim` mode, the average is taken over the
@@ -74,14 +84,20 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
     # evaluation mode -> gold data column
     GOLD_COLUMNS = {'verbatim': 'text-transcript',
                     'keyed': 'keyed-information'}
+    # what time interval a prediction covers; see the class docstring
+    PRED_SPANS = ('point', 'timeframe')
 
-    def __init__(self, batchname: str, mode: str = 'verbatim', **kwargs):
+    def __init__(self, batchname: str, mode: str = 'verbatim',
+                 pred_span: str = 'point', **kwargs):
 
         if mode not in self.GOLD_COLUMNS:
             raise ValueError(f'unknown mode: {mode}')
+        if pred_span not in self.PRED_SPANS:
+            raise ValueError(f'unknown prediction span: {pred_span}')
         self._mode = mode
+        self._pred_span = pred_span
         super().__init__(batchname, **kwargs)
-        self._eval_config = {'mode': mode}
+        self._eval_config = {'mode': mode, 'pred-span': pred_span}
         # guid -> (gold frames, predicted frames, matched gold frames)
         self._frame_counts = {}
         self._source_images_loc = kwargs.get('source_images_loc')
@@ -156,12 +172,16 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
 
         # TODO (krim @ 5/1/25): image OCR scenario for the future?
 
-        :return: (a dict from int (millisecond) to TR result text, gold as-is)
+        :return: (a list of ``((start, end), parsed text)`` pairs, one per
+            TextDocument, where the interval in milliseconds is set by the
+            prediction span (see the class docstring); gold as-is)
         """
         data = Mmif(Path(pred_file).read_text())
         # NOTE that we're also dealing with video scenario
         fps = next((doc.get_property('fps') for doc in data.documents if doc.get_property('fps')), None)
-        preds = {}
+        timeframes = (self._get_timeframes_by_timepoint(data)
+                      if self._pred_span == 'timeframe' else {})
+        preds = []
         # use the last view that has TextDocuments grounded to time points
         for td_view in reversed(data.get_all_views_contain(DocumentTypes.TextDocument)):
             for td in td_view.get_annotations(DocumentTypes.TextDocument):
@@ -171,14 +191,39 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
                 if len(tps) > 1:
                     warnings.warn(f'{td.long_id} in {pred_file} has {len(tps)} source time points; using the first one only', RuntimeWarning)
                 tp = tps[0]
-                in_unit = tp.get_property('timeUnit', 'milliseconds')
-                ms = tuh.convert(data.get_start(tp), in_unit, 'milliseconds', fps)
-                preds[ms] = self._parse_pred_text(td.text_value)
+                tf = timeframes.get(tp.long_id)
+                if self._pred_span == 'timeframe' and tf is None:
+                    warnings.warn(f'{tp.long_id} in {pred_file} is in no TimeFrame; using the time point', RuntimeWarning)
+                ann = tp if tf is None else tf
+                in_unit = ann.get_property('timeUnit', 'milliseconds')
+                start = tuh.convert(data.get_start(ann), in_unit,
+                                    'milliseconds', fps)
+                end = tuh.convert(data.get_end(ann), in_unit,
+                                  'milliseconds', fps)
+                preds.append(((start, end + 1),
+                              self._parse_pred_text(td.text_value)))
             if preds:
                 break
         if not preds:
             raise Exception("No TR view found in the MMIF file. A TR view should contain TextDocument with `origins` (or legacy `origin`) or Alignment to TimePoint annotations.")
         return preds, gold
+
+    @staticmethod
+    def _get_timeframes_by_timepoint(data: Mmif) -> dict:
+        """
+        :return: a dict from the long ID of a `TimePoint` to the
+            `TimeFrame` it is a representative of or, failing that, a
+            target of
+        """
+        representatives, targets = {}, {}
+        for view in data.get_all_views_contain(AnnotationTypes.TimeFrame):
+            for tf in view.get_annotations(AnnotationTypes.TimeFrame):
+                for prop, index in (('representatives', representatives),
+                                    ('targets', targets)):
+                    for ref in tf.get_property(prop, None) or []:
+                        long_id = ref if ':' in ref else f'{view.id}:{ref}'
+                        index.setdefault(long_id, tf)
+        return {**targets, **representatives}
 
     def _is_no_text(self, text: str) -> bool:
         return text.strip().rstrip('.').strip().upper() in self.NO_TEXT_MARKERS
@@ -259,9 +304,12 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
             tps.extend(cls._get_source_timepoints(data, data[origin], seen))
         return tps
 
-    def _add_sbs_row(self, guid, n_gold, pred_tp, gold_ms, gold_datum,
+    def _add_sbs_row(self, guid, n_gold, pred_range, gold_ms, gold_datum,
                      pred_datum, cs_score, ci_score):
-        row = [f'{guid} ({n_gold} rows)', pred_tp, gold_datum, pred_datum,
+        # a time point shows as its millisecond, a span as `start-end`
+        start, end = pred_range
+        at = str(start) if end - start <= 1 else f'{start}-{end - 1}'
+        row = [f'{guid} ({n_gold} rows)', at, gold_datum, pred_datum,
                cs_score, ci_score]
         if self._source_images_loc:
             # find the source image
@@ -294,45 +342,14 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
             return self._compare_pair_keyed(guid, gold, pred)
         cased_cers = []
         uncased_cers = []
-        matched = set()  # indices of gold ranges matched by a prediction
-        # keys of the gold dict is (s, e) range, extract and sort by the start
-        gold_ranges = sorted(list(gold.keys()), key=lambda x: x[0])
-        for i, (pred_tp, pred_datum) in enumerate(pred.items()):
-            range_idx = find_range_index(gold_ranges, pred_tp, threshold=self.TIMING_MS_THRESHOLD)
-            if range_idx == -1:
-                # this means the prediction is outside of any gold range
-                # TODO (krim @ 5/1/25): how to handle this?
-                continue
-            # otherwise, we have a valid range
-            gold_range = gold_ranges[range_idx]
-            gold_ms = gold_range[0]  # start of the range
-            # print('===', guid, gold_ms)
-            gold_datum = gold[gold_range]
-            # print(f'comparing\n---\n{pred_str}\n===\n{gold_str}\n---')
-            if not gold_datum: # found an instance of null keyed information 8/18/25
-                continue
-            matched.add(range_idx)
+        for gold_range, gold_datum, pred_range, pred_datum in self._pair(
+                guid, gold, pred, missing=''):
             cs_cer, ci_cer = self._compute_cer(gold_datum, pred_datum)
-            # print(f'CER cased: {cs_cers}, uncased: {ci_cers}\n\n')
             if self._do_sbs:
-                self._add_sbs_row(guid, len(gold), pred_tp, gold_ms,
+                self._add_sbs_row(guid, len(gold), pred_range, gold_range[0],
                                   gold_datum, pred_datum, cs_cer, ci_cer)
             cased_cers.append(cs_cer)
             uncased_cers.append(ci_cer)
-        for range_idx, gold_range in enumerate(gold_ranges):
-            gold_datum = gold[gold_range]
-            if range_idx in matched or not gold_datum:
-                continue
-            # a gold frame without a prediction is missed
-            cs_cer, ci_cer = self._compute_cer(gold_datum, '')
-            if self._do_sbs:
-                self._add_sbs_row(guid, len(gold), gold_range[0],
-                                  gold_range[0], gold_datum, '', cs_cer,
-                                  ci_cer)
-            cased_cers.append(cs_cer)
-            uncased_cers.append(ci_cer)
-        n_gold = sum(1 for datum in gold.values() if datum)
-        self._frame_counts[guid] = (n_gold, len(pred), len(matched))
         if len(cased_cers) == 0:
             return -1, -1
         return self._aggregate_cers(cased_cers, uncased_cers)
@@ -345,37 +362,38 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
             frames
         """
         counts = collections.defaultdict(collections.Counter)
-        matched = set()  # indices of gold ranges matched by a prediction
-        gold_ranges = sorted(list(gold.keys()), key=lambda x: x[0])
-        for pred_tp, pred_datum in pred.items():
-            range_idx = find_range_index(
-                gold_ranges, pred_tp, threshold=self.TIMING_MS_THRESHOLD)
-            if range_idx == -1:
-                continue
-            gold_ms = gold_ranges[range_idx][0]
-            gold_datum = gold[gold_ranges[range_idx]]
-            if not gold_datum:  # null keyed information
-                continue
-            matched.add(range_idx)
+        for gold_range, gold_datum, pred_range, pred_datum in self._pair(
+                guid, gold, pred, missing={}):
             frame_cs, frame_ci = self._compare_keyed_frame(
                 counts, gold_datum, pred_datum)
             if self._do_sbs:
-                self._add_sbs_row(guid, len(gold), pred_tp, gold_ms,
+                self._add_sbs_row(guid, len(gold), pred_range, gold_range[0],
                                   gold_datum, pred_datum, frame_cs, frame_ci)
-        for range_idx, gold_range in enumerate(gold_ranges):
-            gold_datum = gold[gold_range]
-            if range_idx in matched or not gold_datum:
-                continue
-            # a gold frame without a prediction has all its keys missed
-            frame_cs, frame_ci = self._compare_keyed_frame(
-                counts, gold_datum, {})
-            if self._do_sbs:
-                self._add_sbs_row(guid, len(gold), gold_range[0],
-                                  gold_range[0], gold_datum, {}, frame_cs,
-                                  frame_ci)
-        n_gold = sum(1 for datum in gold.values() if datum)
-        self._frame_counts[guid] = (n_gold, len(pred), len(matched))
         return dict(counts)
+
+    def _pair(self, guid: str, gold: dict, pred: list, missing) -> list:
+        """
+        Pairs the gold frames of one GUID with its predictions (see the
+        class docstring) and records the frame counts. Gold frames without
+        data (e.g., null keyed information) are left out.
+
+        :param missing: the prediction value of an unpaired gold frame
+        :return: ``(gold range, gold value, predicted range, predicted
+            value)`` per gold frame, in time order; for an unpaired gold
+            frame, the predicted range is the gold range and the predicted
+            value is ``missing``
+        """
+        gold_ranges = sorted(r for r, datum in gold.items() if datum)
+        pairs = dict(pair_intervals(gold_ranges, [r for r, _ in pred],
+                                    tolerance=self.TIMING_MS_THRESHOLD))
+        self._frame_counts[guid] = (len(gold_ranges), len(pred), len(pairs))
+        paired = []
+        for gi, gold_range in enumerate(gold_ranges):
+            pred_range, pred_datum = (pred[pairs[gi]] if gi in pairs
+                                      else (gold_range, missing))
+            paired.append((gold_range, gold[gold_range], pred_range,
+                           pred_datum))
+        return paired
 
     def _compare_keyed_frame(self, counts, gold_datum: dict,
                              pred_datum: dict) -> Tuple[dict, dict]:
@@ -574,12 +592,19 @@ if __name__ == "__main__":
         default='verbatim',
         help='`verbatim` compares transcriptions by CER; `keyed` compares '
              'keyed information (KIE) by piCER (default: %(default)s)')
+    parser.add_argument(
+        '--pred-span', choices=TextRecognitionEvaluator.PRED_SPANS,
+        default='point',
+        help='time interval a prediction covers when matched to gold '
+             'frames: `point` is the time point of the frame it was read '
+             'from, `timeframe` the span of the TimeFrame that frame '
+             'represents (default: %(default)s)')
     args = parser.parse_args()
 
     evaluator = TextRecognitionEvaluator(
         batchname=args.batchname, gold_loc=args.golds, pred_loc=args.preds,
         sbs=args.sbs, source_images_loc=args.source_directory,
-        mode=args.mode)
+        mode=args.mode, pred_span=args.pred_span)
     evaluator.calculate_metrics(by_guid=True)
     report = evaluator.write_report()
     args.export.write(report.getvalue())
