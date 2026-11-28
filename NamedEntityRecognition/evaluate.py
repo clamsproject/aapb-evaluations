@@ -52,7 +52,7 @@ class NamedEntityRecognitionEvaluator(ClamsAAPBEvaluationTask):
     """
     
     def __init__(self, batchname: str, gold_loc: Union[str, Path] = None, pred_loc: Union[str, Path] = None, **kwargs):
-        super().__init__(batchname, gold_loc, pred_loc)
+        super().__init__(batchname, gold_loc, pred_loc, **kwargs)
         self.logger.setLevel('DEBUG')
         self.include_bio = False
 
@@ -212,7 +212,7 @@ if __name__ == "__main__":
     parser = NamedEntityRecognitionEvaluator.prep_argparser()
     args = parser.parse_args()
 
-    evaluator = NamedEntityRecognitionEvaluator(args.batchname, args.golds, args.preds)
+    evaluator = NamedEntityRecognitionEvaluator(args.batchname, args.golds, args.preds, guids=args.guids)
     evaluator.calculate_metrics(by_guid=False)
     report = evaluator.write_report()
     args.export.write(report.getvalue())

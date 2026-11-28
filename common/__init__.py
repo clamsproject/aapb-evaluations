@@ -65,6 +65,8 @@ class ClamsAAPBEvaluationTask(ABC):
         :param pred_loc: Path to directory containing prediction MMIFs.
         :param kwargs: Additional options:
 
+            - ``guids`` (list of str): AAPB GUIDs to evaluate, in place
+              of a batch; cannot be combined with ``batchname``.
             - ``sbs`` (bool): Include a side-by-side view section in the
               report by calling ``write_side_by_side_view()``.
               Default ``False``.
@@ -87,9 +89,14 @@ class ClamsAAPBEvaluationTask(ABC):
             self._batchnames = [batchname]
         else:
             self._batchnames = list(batchname)
+        self._guids = sorted(set(kwargs.get('guids') or []))
+        if self._batchnames and self._guids:
+            raise ValueError('Give either batch names or GUIDs, not both.')
         self.pairs = {}  # guid: [gold, pred] pairs
         for name in self._batchnames:
             self._set_guids_from_batchname(name)
+        for guid in self._guids:
+            self.pairs[guid] = [None, None]
 
         # read data file paths
         self._gold_loc = gold_loc
@@ -194,6 +201,8 @@ class ClamsAAPBEvaluationTask(ABC):
         batch_group.add_argument('-b', '--batchname', type=str, help='Batch name (set of AAPB GUIDs) for the task')
         batch_group.add_argument('--batchnames', dest='batchname', nargs='+', metavar='BATCHNAME',
                                  help='Several batch names, whose GUIDs are evaluated together')
+        batch_group.add_argument('--guids', nargs='+', metavar='GUID',
+                                 help='AAPB GUIDs to evaluate, in place of a batch')
         parser.add_argument('--source-directory', nargs='?',
                             help='directory that contains original source files without annotations. Only use when information only in the source is needed for calculating evaluation metrics.',
                             default=None)
@@ -555,6 +564,8 @@ class ClamsAAPBEvaluationTask(ABC):
             batch_info = ', '.join(
                 f"[{name}](https://github.com/clamsproject/aapb-annotations/tree/main/batches/{name}.txt)"
                 for name in self._batchnames)
+        elif self._guids:
+            batch_info = f"unspecified (given GUIDs: {', '.join(self._guids)})"
         else:
             guids = sorted(self.pairs.keys())
             batch_info = f"unspecified (GUIDs: {', '.join(guids)})"

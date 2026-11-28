@@ -667,7 +667,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     evaluator = TextRecognitionEvaluator(
-        batchname=args.batchname, gold_loc=args.golds, pred_loc=args.preds,
+        batchname=args.batchname, guids=args.guids,
+        gold_loc=args.golds, pred_loc=args.preds,
         sbs=args.sbs, source_images_loc=args.source_directory,
         mode=args.mode, pred_span=args.pred_span)
     evaluator.calculate_metrics(by_guid=True)

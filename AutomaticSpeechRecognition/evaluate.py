@@ -81,7 +81,7 @@ if __name__ == "__main__":
     parser = AutomaticSpeechRecognitionEvaluator.prep_argparser()
     args = parser.parse_args()
     
-    evaluator = AutomaticSpeechRecognitionEvaluator(batchname=args.batchname, gold_loc=args.golds, pred_loc=args.preds)
+    evaluator = AutomaticSpeechRecognitionEvaluator(batchname=args.batchname, guids=args.guids, gold_loc=args.golds, pred_loc=args.preds)
     evaluator.calculate_metrics(by_guid=True)
     report = evaluator.write_report()
     args.export.write(report.getvalue())
