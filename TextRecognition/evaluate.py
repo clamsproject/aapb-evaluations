@@ -1,5 +1,6 @@
 import base64
 import collections
+import json
 import sys
 import warnings
 from pathlib import Path
@@ -12,37 +13,75 @@ from mmif.utils import timeunit_helper as tuh
 
 from common import ClamsAAPBEvaluationTask
 from common.helpers import find_range_index
-from common.metrics import cer
+from common.metrics import cer, picer_counts
 
 
 class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
     """
-    Evaluating Text Recognition (a.k.a OCR) results, using CER (Character 
-    Error Rate) metric. CER calculates the accuracy on the character level,
-    using edit distance algorithm. Namely, CER tells "how many edits" it 
-    takes to correct the predicted result into the gold standard text. That 
-    said, note that 
+    Evaluating Text Recognition (a.k.a OCR) results, in one of two modes.
+
+    `verbatim` mode compares the verbatim transcription of each gold frame
+    (`text-transcript` in the gold data) with the predicted text, using CER
+    (Character Error Rate). CER tells "how many edits" it takes to correct
+    the predicted text into the gold text, divided by the length of the
+    gold text. Note that
 
     1. For CER, the lower the value, the better the performance.
-    1. CER can be more that 100%, although it sounds strange. 
-    
+    1. CER can be more than 100%, when the prediction is much longer than
+       the gold text.
+
+    `keyed` mode (a.k.a keyed information extraction, KIE) compares the
+    structured reading of each gold frame (the `keyed-information`
+    dictionary in the gold data) with a predicted JSON dictionary, using
+    permutation invariant CER (piCER, see
+    https://github.com/clamsproject/aapb-evaluations/issues/51). For each
+    key in either dictionary, values are lists of strings (a single string
+    is a list of one), and gold and predicted items are paired 1:1 so that
+    the total number of edits is minimal; unpaired gold items count as
+    deletions and unpaired predicted items as insertions. A key counts as
+    found when both sides have a non-empty value, which gives key-level
+    precision and recall. piCER of a key is the total number of edits
+    divided by the total gold length over all frames where the gold has
+    that key (micro average); the `*` key pools all keys.
+
     For each GUID, the results list the number of gold frames, predicted
     frames, and gold frames matched by a prediction, with a status: `ok`,
     `no-match` (no prediction matched any gold frame; often a sign that the
     predictions come from other frames than the gold, e.g., from another
     frame sampling), or `read-error` (the prediction MMIF could not be
-    read). A gold frame without a matching prediction counts as missed, as
-    an empty prediction (CER 100%). Scores are left empty only for
-    `read-error` GUIDs, and the average is taken over the other GUIDs.
+    read). A gold frame without a matching prediction counts as missed: as
+    an empty prediction (CER 100%) in `verbatim` mode, and with all its gold
+    keys missed in `keyed` mode. Scores are left empty only for
+    `read-error` GUIDs. In `verbatim` mode, the average is taken over the
+    other GUIDs; in `keyed` mode, the `TOTAL` rows pool their counts.
+
+    A prediction (or, in `keyed` mode, a predicted value) that is empty or
+    a common "no text" marker (e.g., `NONE`, `N/A`) is scored as empty,
+    that is, as 100% error against a non-empty gold text.
+
+    Otherwise predictions are scored as written: deviations from the
+    expected output format, such as markdown code fences around a
+    transcription or around a JSON dictionary, count as errors.
 
     General information on TR evaluation can be found https://en.wikipedia.org/wiki/Optical_character_recognition#Accuracy
     And more details on the edit distance (Levenshtein algorithm) can be found https://en.wikipedia.org/wiki/Levenshtein_distance
     """
     TIMING_MS_THRESHOLD = 10  # threshold for matching gold and pred time points, in milliseconds
-    
-    def __init__(self, batchname: str, **kwargs):
+    # prediction texts read as "no text", compared after stripping
+    # whitespace and trailing periods, case-insensitively
+    NO_TEXT_MARKERS = frozenset({'', 'NONE', 'NULL', 'N/A', 'NA', 'NO TEXT',
+                                 '-'})
+    # evaluation mode -> gold data column
+    GOLD_COLUMNS = {'verbatim': 'text-transcript',
+                    'keyed': 'keyed-information'}
 
+    def __init__(self, batchname: str, mode: str = 'verbatim', **kwargs):
+
+        if mode not in self.GOLD_COLUMNS:
+            raise ValueError(f'unknown mode: {mode}')
+        self._mode = mode
         super().__init__(batchname, **kwargs)
+        self._eval_config = {'mode': mode}
         # guid -> (gold frames, predicted frames, matched gold frames)
         self._frame_counts = {}
         self._source_images_loc = kwargs.get('source_images_loc')
@@ -73,10 +112,12 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
         
         """
         df = self._get_gold_data(gold_file)
-
-        # then "un"-escape newlines
-        df['text-transcript'] = df['text-transcript'].apply(lambda x: x.replace('\\n', '\n'))
-        return {(row['start'], row['end']): row['text-transcript'] for _, row in df.iterrows()}
+        col = self.GOLD_COLUMNS[self._mode]
+        if self._mode == 'verbatim':
+            # then "un"-escape newlines
+            df[col] = df[col].apply(lambda x: x.replace('\\n', '\n'))
+        return {(row['start'], row['end']): row[col]
+                for _, row in df.iterrows()}
 
     @staticmethod
     def _get_gold_data(gold_file: Union[str, Path]) -> pd.DataFrame:
@@ -139,12 +180,51 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
             raise Exception("No TR view found in the MMIF file. A TR view should contain TextDocument with `origins` (or legacy `origin`) or Alignment to TimePoint annotations.")
         return preds, gold
 
+    def _is_no_text(self, text: str) -> bool:
+        return text.strip().rstrip('.').strip().upper() in self.NO_TEXT_MARKERS
+
     def _parse_pred_text(self, text: str) -> Any:
         """
         Turns the text of a predicted `TextDocument` into the value to
-        compare with the gold; the text itself, here.
+        compare with the gold. In `verbatim` mode, "no text" markers become
+        an empty string. In `keyed` mode, the text must be a JSON
+        dictionary; anything else (including JSON wrapped in a markdown code
+        fence) becomes an empty dictionary, i.e., all keys missed.
         """
-        return text
+        if self._mode == 'verbatim':
+            return '' if self._is_no_text(text) else text
+        # TODO: JSON in a TextDocument is a stopgap until KIE results have
+        # their own annotation types; see
+        # https://github.com/clamsproject/clams-vocabulary/issues/13
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            if not self._is_no_text(text):
+                warnings.warn(f'not a JSON string: {text!r}', RuntimeWarning)
+            return {}
+        if not isinstance(parsed, dict):
+            warnings.warn(f'not a JSON dictionary: {text!r}', RuntimeWarning)
+            return {}
+        return parsed
+
+    def _as_items(self, value, drop_no_text: bool = False) -> list:
+        """
+        Turns a keyed value (a string, a list of strings, or `None`) into a
+        list of non-empty strings, for piCER. With ``drop_no_text``, "no
+        text" markers are dropped as well (for predicted values).
+        """
+        if value is None:
+            return []
+        values = value if isinstance(value, (list, tuple)) else [value]
+        items = []
+        for v in values:
+            if v is None:
+                continue
+            s = v if isinstance(v, str) else json.dumps(v)
+            if not s.strip() or (drop_no_text and self._is_no_text(s)):
+                continue
+            items.append(s)
+        return items
 
     @classmethod
     def _get_source_timepoints(cls, data: Mmif, ann, _seen=None) -> list:
@@ -179,13 +259,6 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
             tps.extend(cls._get_source_timepoints(data, data[origin], seen))
         return tps
 
-    @staticmethod
-    def _missing_pred(gold_datum):
-        """
-        The prediction value of a gold frame without a prediction.
-        """
-        return ''
-
     def _add_sbs_row(self, guid, n_gold, pred_tp, gold_ms, gold_datum,
                      pred_datum, cs_score, ci_score):
         row = [f'{guid} ({n_gold} rows)', pred_tp, gold_datum, pred_datum,
@@ -212,8 +285,13 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
 
     def _compare_pair(self, guid: str, gold: Any, pred: Any) -> Any:
         """
-        returns WER scores one for cased and another for uncased (ignore case)
+        In `verbatim` mode, returns the mean CER over gold frames (a frame
+        without a prediction scores 100%), cased and uncased. In `keyed`
+        mode, returns piCER and key detection counts for each key (see
+        `_compare_pair_keyed`).
         """
+        if self._mode == 'keyed':
+            return self._compare_pair_keyed(guid, gold, pred)
         cased_cers = []
         uncased_cers = []
         matched = set()  # indices of gold ranges matched by a prediction
@@ -246,11 +324,10 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
             if range_idx in matched or not gold_datum:
                 continue
             # a gold frame without a prediction is missed
-            missing = self._missing_pred(gold_datum)
-            cs_cer, ci_cer = self._compute_cer(gold_datum, missing)
+            cs_cer, ci_cer = self._compute_cer(gold_datum, '')
             if self._do_sbs:
                 self._add_sbs_row(guid, len(gold), gold_range[0],
-                                  gold_range[0], gold_datum, missing, cs_cer,
+                                  gold_range[0], gold_datum, '', cs_cer,
                                   ci_cer)
             cased_cers.append(cs_cer)
             uncased_cers.append(ci_cer)
@@ -259,7 +336,90 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
         if len(cased_cers) == 0:
             return -1, -1
         return self._aggregate_cers(cased_cers, uncased_cers)
-    
+
+    def _compare_pair_keyed(self, guid: str, gold: Any, pred: Any) -> dict:
+        """
+        :return: a dict from key to counts: `tp` (both sides have the key),
+            `fn` (gold only), `fp` (prediction only), and `edits_cased`,
+            `edits_uncased`, `gold_chars` for piCER over `tp` and `fn`
+            frames
+        """
+        counts = collections.defaultdict(collections.Counter)
+        matched = set()  # indices of gold ranges matched by a prediction
+        gold_ranges = sorted(list(gold.keys()), key=lambda x: x[0])
+        for pred_tp, pred_datum in pred.items():
+            range_idx = find_range_index(
+                gold_ranges, pred_tp, threshold=self.TIMING_MS_THRESHOLD)
+            if range_idx == -1:
+                continue
+            gold_ms = gold_ranges[range_idx][0]
+            gold_datum = gold[gold_ranges[range_idx]]
+            if not gold_datum:  # null keyed information
+                continue
+            matched.add(range_idx)
+            frame_cs, frame_ci = self._compare_keyed_frame(
+                counts, gold_datum, pred_datum)
+            if self._do_sbs:
+                self._add_sbs_row(guid, len(gold), pred_tp, gold_ms,
+                                  gold_datum, pred_datum, frame_cs, frame_ci)
+        for range_idx, gold_range in enumerate(gold_ranges):
+            gold_datum = gold[gold_range]
+            if range_idx in matched or not gold_datum:
+                continue
+            # a gold frame without a prediction has all its keys missed
+            frame_cs, frame_ci = self._compare_keyed_frame(
+                counts, gold_datum, {})
+            if self._do_sbs:
+                self._add_sbs_row(guid, len(gold), gold_range[0],
+                                  gold_range[0], gold_datum, {}, frame_cs,
+                                  frame_ci)
+        n_gold = sum(1 for datum in gold.values() if datum)
+        self._frame_counts[guid] = (n_gold, len(pred), len(matched))
+        return dict(counts)
+
+    def _compare_keyed_frame(self, counts, gold_datum: dict,
+                             pred_datum: dict) -> Tuple[dict, dict]:
+        """
+        Adds the counts of one frame to ``counts`` (see
+        `_compare_pair_keyed`), and returns the frame's piCER per key,
+        cased and uncased.
+        """
+        frame_cs, frame_ci = {}, {}
+        for key in sorted(set(gold_datum) | set(pred_datum)):
+            gold_items = self._as_items(gold_datum.get(key))
+            pred_items = self._as_items(pred_datum.get(key),
+                                        drop_no_text=True)
+            if not gold_items and not pred_items:
+                continue
+            c = counts[key]
+            if gold_items and pred_items:
+                c['tp'] += 1
+            elif gold_items:
+                c['fn'] += 1
+            else:
+                # no gold length to normalize by; counted in precision
+                c['fp'] += 1
+                continue
+            edits_cs, n = picer_counts(gold_items, pred_items, True)
+            edits_ci, _ = picer_counts(gold_items, pred_items, False)
+            c['edits_cased'] += edits_cs
+            c['edits_uncased'] += edits_ci
+            c['gold_chars'] += n
+            frame_cs[key], frame_ci[key] = edits_cs / n, edits_ci / n
+        return frame_cs, frame_ci
+
+    @staticmethod
+    def _keyed_scores(c: collections.Counter) -> list:
+        """
+        :return: piCER cased, piCER uncased, key precision, key recall
+        """
+        def ratio(num, den):
+            return num / den if den else None
+        return [ratio(c['edits_cased'], c['gold_chars']),
+                ratio(c['edits_uncased'], c['gold_chars']),
+                ratio(c['tp'], c['tp'] + c['fp']),
+                ratio(c['tp'], c['tp'] + c['fn'])]
+
     @staticmethod
     def _aggregate_cers(cased_cers, uncased_cers):
         """
@@ -298,6 +458,8 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
                 if res is False]
 
     def _finalize_results(self):
+        if self._mode == 'keyed':
+            return self._finalize_keyed_results()
         cer_cols = ['GUID', 'mean-CER-cased', 'mean-CER-uncased']
         count_cols = ['gold-frames', 'pred-frames', 'matched-frames']
         rows = []
@@ -321,6 +483,49 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
         n_ok = (df['status'] == 'ok').sum()
         average += [f'{n_ok} of {len(df)} ok']
         df.loc[len(df)] = average
+        self._results = df.to_csv(index=False, sep=',', header=True)
+
+    def _finalize_keyed_results(self):
+        score_cols = ['piCER-cased', 'piCER-uncased', 'key-precision',
+                      'key-recall']
+        count_cols = ['gold-frames', 'pred-frames', 'matched-frames']
+        rows = []
+        totals = collections.defaultdict(collections.Counter)
+        frame_totals = [0, 0, 0]
+        n_ok = 0
+        for guid, results in self._calculations.items():
+            if results is False:
+                # the pred file is there but could not be read
+                gold = self._read_gold(self.pairs[guid][0])
+                counts = [sum(1 for datum in gold.values() if datum), 0, 0]
+                status = 'read-error'
+            else:
+                counts = list(self._frame_counts[guid])
+                status = 'ok' if counts[2] else 'no-match'
+            frame_totals = [t + n for t, n in zip(frame_totals, counts)]
+            if status == 'read-error':
+                rows.append([guid, '*'] + [None] * len(score_cols)
+                            + counts + [status])
+                continue
+            n_ok += status == 'ok'
+            pooled = collections.Counter()
+            for key, c in sorted(results.items()):
+                rows.append([guid, key] + self._keyed_scores(c)
+                            + counts + [status])
+                totals[key].update(c)
+                pooled.update(c)
+            rows.append([guid, '*'] + self._keyed_scores(pooled)
+                        + counts + [status])
+        pooled = collections.Counter()
+        total_status = f'{n_ok} of {len(self._calculations)} ok'
+        for key, c in sorted(totals.items()):
+            rows.append(['TOTAL', key] + self._keyed_scores(c)
+                        + frame_totals + [total_status])
+            pooled.update(c)
+        rows.append(['TOTAL', '*'] + self._keyed_scores(pooled)
+                    + frame_totals + [total_status])
+        df = pd.DataFrame(rows, columns=['GUID', 'key'] + score_cols
+                          + count_cols + ['status'])
         self._results = df.to_csv(index=False, sep=',', header=True)
 
     @staticmethod
@@ -364,9 +569,17 @@ if __name__ == "__main__":
     parser = TextRecognitionEvaluator.prep_argparser()
     parser.add_argument('-s', '--sbs', action='store_true',
                         help='include side-by-side comparison of text pieces in the report for visualization', )
+    parser.add_argument(
+        '--mode', choices=sorted(TextRecognitionEvaluator.GOLD_COLUMNS),
+        default='verbatim',
+        help='`verbatim` compares transcriptions by CER; `keyed` compares '
+             'keyed information (KIE) by piCER (default: %(default)s)')
     args = parser.parse_args()
 
-    evaluator = TextRecognitionEvaluator(batchname=args.batchname, gold_loc=args.golds, pred_loc=args.preds, sbs=args.sbs, source_images_loc=args.source_directory)
+    evaluator = TextRecognitionEvaluator(
+        batchname=args.batchname, gold_loc=args.golds, pred_loc=args.preds,
+        sbs=args.sbs, source_images_loc=args.source_directory,
+        mode=args.mode)
     evaluator.calculate_metrics(by_guid=True)
     report = evaluator.write_report()
     args.export.write(report.getvalue())

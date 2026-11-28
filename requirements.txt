@@ -10,6 +10,7 @@ pandas
 # for pandas `to_markdown()` in reports
 tabulate
 scikit-learn
+scipy
 opencv-python
 
 # metrics
