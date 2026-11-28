@@ -28,9 +28,12 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
     
     For each GUID, the results list the number of gold frames, predicted
     frames, and gold frames matched by a prediction, with a status: `ok`,
-    `no-match` (no prediction matched any gold frame), or `read-error` (the
-    prediction MMIF could not be read). CER values are filled in only for
-    `ok` GUIDs, and the average is taken over the `ok` GUIDs.
+    `no-match` (no prediction matched any gold frame; often a sign that the
+    predictions come from other frames than the gold, e.g., from another
+    frame sampling), or `read-error` (the prediction MMIF could not be
+    read). A gold frame without a matching prediction counts as missed, as
+    an empty prediction (CER 100%). Scores are left empty only for
+    `read-error` GUIDs, and the average is taken over the other GUIDs.
 
     General information on TR evaluation can be found https://en.wikipedia.org/wiki/Optical_character_recognition#Accuracy
     And more details on the edit distance (Levenshtein algorithm) can be found https://en.wikipedia.org/wiki/Levenshtein_distance
@@ -176,6 +179,37 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
             tps.extend(cls._get_source_timepoints(data, data[origin], seen))
         return tps
 
+    @staticmethod
+    def _missing_pred(gold_datum):
+        """
+        The prediction value of a gold frame without a prediction.
+        """
+        return ''
+
+    def _add_sbs_row(self, guid, n_gold, pred_tp, gold_ms, gold_datum,
+                     pred_datum, cs_score, ci_score):
+        row = [f'{guid} ({n_gold} rows)', pred_tp, gold_datum, pred_datum,
+               cs_score, ci_score]
+        if self._source_images_loc:
+            # find the source image
+            image_names = self._source_image_timestamps[guid]
+            img_tss = sorted(image_names)
+            img_ts_ranges = [(ts, ts + 1) for ts in img_tss]
+            img_ts_idx = find_range_index(
+                img_ts_ranges, gold_ms, threshold=self.TIMING_MS_THRESHOLD)
+            if img_ts_idx == -1:
+                # if we could not find the image, just add an empty string
+                row.append('')
+            else:
+                source_image = (Path(self._source_images_loc)
+                                / image_names[img_tss[img_ts_idx]])
+                # encode with base64 string for html embedding
+                b64str = base64.b64encode(
+                    source_image.read_bytes()).decode('utf-8')
+                row.append(f'<img src="data:image/jpeg;base64,{b64str}" '
+                           f'alt="{gold_ms} milliseconds in {guid} video"/>')
+        self._sbs.loc[len(self._sbs)] = row
+
     def _compare_pair(self, guid: str, gold: Any, pred: Any) -> Any:
         """
         returns WER scores one for cased and another for uncased (ignore case)
@@ -203,23 +237,21 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
             cs_cer, ci_cer = self._compute_cer(gold_datum, pred_datum)
             # print(f'CER cased: {cs_cers}, uncased: {ci_cers}\n\n')
             if self._do_sbs:
-                # add to side-by-side comparison
-                row = [f'{guid} ({len(gold)} rows)', pred_tp, gold_datum, pred_datum, cs_cer, ci_cer]
-                if self._source_images_loc:
-                    # find the source image
-                    img_tss = sorted(list(self._source_image_timestamps[guid].keys()))
-                    img_ts_ranges = [(ts, ts + 1) for ts in img_tss]
-                    img_ts_idx = find_range_index(img_ts_ranges, gold_ms, threshold=self.TIMING_MS_THRESHOLD)
-                    if img_ts_idx == -1:
-                        # if we could not find the image, just add an empty string
-                        row.append('')
-                    else:
-                        source_image_fname = self._source_image_timestamps[guid][img_tss[img_ts_idx]]
-                        source_image = Path(self._source_images_loc) / source_image_fname
-                        # encode with base64 string for html embedding
-                        b64str = base64.b64encode(open(source_image, 'rb').read()).decode('utf-8')
-                        row.append(f'<img src="data:image/jpeg;base64,{b64str}" alt="{gold_ms} milliseconds in {guid} video"/>')
-                self._sbs.loc[len(self._sbs)] = row
+                self._add_sbs_row(guid, len(gold), pred_tp, gold_ms,
+                                  gold_datum, pred_datum, cs_cer, ci_cer)
+            cased_cers.append(cs_cer)
+            uncased_cers.append(ci_cer)
+        for range_idx, gold_range in enumerate(gold_ranges):
+            gold_datum = gold[gold_range]
+            if range_idx in matched or not gold_datum:
+                continue
+            # a gold frame without a prediction is missed
+            missing = self._missing_pred(gold_datum)
+            cs_cer, ci_cer = self._compute_cer(gold_datum, missing)
+            if self._do_sbs:
+                self._add_sbs_row(guid, len(gold), gold_range[0],
+                                  gold_range[0], gold_datum, missing, cs_cer,
+                                  ci_cer)
             cased_cers.append(cs_cer)
             uncased_cers.append(ci_cer)
         n_gold = sum(1 for datum in gold.values() if datum)
@@ -277,16 +309,17 @@ class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):
                 rows.append([guid, None, None, n_gold, 0, 0, 'read-error'])
                 continue
             counts = list(self._frame_counts[guid])
-            if counts[2] == 0:
-                rows.append([guid, None, None] + counts + ['no-match'])
-            else:
-                rows.append([guid] + list(results) + counts + ['ok'])
+            status = 'ok' if counts[2] else 'no-match'
+            # (-1, -1): no gold frame with data to score
+            scores = [None, None] if results == (-1, -1) else list(results)
+            rows.append([guid] + scores + counts + [status])
         df = pd.DataFrame(rows, columns=cer_cols + count_cols + ['status'])
-        # average CERs over the `ok` GUIDs, sum the frame counts
-        ok = df[df['status'] == 'ok']
-        average = self._average_results_over_guids(ok[cer_cols])
+        # average CERs over the GUIDs that could be read, sum the counts
+        scored = df[df['status'] != 'read-error']
+        average = self._average_results_over_guids(scored[cer_cols])
         average += [df[col].sum() for col in count_cols]
-        average += [f'{len(ok)} of {len(df)} ok']
+        n_ok = (df['status'] == 'ok').sum()
+        average += [f'{n_ok} of {len(df)} ok']
         df.loc[len(df)] = average
         self._results = df.to_csv(index=False, sep=',', header=True)
 

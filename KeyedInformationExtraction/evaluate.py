@@ -65,6 +65,14 @@ class KeyedInformationExtractionEvaluator(TextRecognitionEvaluator):
             return {"name-as-written": "", "name-normalized": "", "attributes": []}
 
     @staticmethod
+    def _missing_pred(gold_datum):
+        """
+        The prediction value of a gold frame without a prediction: an empty
+        value for each gold key.
+        """
+        return {key: '' for key in gold_datum}
+
+    @staticmethod
     def _aggregate_cers(cased_cers, uncased_cers):
         """
         Aggregates the results from cased and uncased dictionaries.

@@ -52,14 +52,15 @@ if 'LOCAL_AAPB_ANNOTATIONS' in os.environ:
 
 class ClamsAAPBEvaluationTask(ABC):
 
-    def __init__(self, batchname: str, gold_loc: Union[str, Path] = None, pred_loc: Union[str, Path] = None, **kwargs):
+    def __init__(self, batchname: Union[str, List[str], None], gold_loc: Union[str, Path] = None, pred_loc: Union[str, Path] = None, **kwargs):
         """
         Initialize the evaluation task with a batch name. A "batch" is a
         collection of AAPB GUIDs that are used for evaluation. The batch
         name can be found in the aapb-annotations repository (see
         ``batches`` directory in the repository).
 
-        :param batchname: Name of the AAPB GUID batch to evaluate.
+        :param batchname: Name of the AAPB GUID batch to evaluate, or a
+            list of batch names whose GUIDs are evaluated together.
         :param gold_loc: Path to directory containing gold files.
         :param pred_loc: Path to directory containing prediction MMIFs.
         :param kwargs: Additional options:
@@ -79,10 +80,16 @@ class ClamsAAPBEvaluationTask(ABC):
         self._taskname = 'NO-TASK' if self.__class__ == ClamsAAPBEvaluationTask else \
             Path(inspect.getfile(self.__class__)).parent.name  # use the name of the directory as the name
         self.logger = logging.getLogger(self._taskname)
-        self._batchname = batchname  # store batchname for report generation
+        # store batch names for report generation
+        if batchname is None:
+            self._batchnames = []
+        elif isinstance(batchname, str):
+            self._batchnames = [batchname]
+        else:
+            self._batchnames = list(batchname)
         self.pairs = {}  # guid: [gold, pred] pairs
-        if batchname is not None:
-            self._set_guids_from_batchname(batchname)
+        for name in self._batchnames:
+            self._set_guids_from_batchname(name)
 
         # read data file paths
         self._gold_loc = gold_loc
@@ -181,7 +188,12 @@ class ClamsAAPBEvaluationTask(ABC):
         parser.add_argument('-g', '--golds', type=str, required=True, help='directory containing gold files (non-MMIF)')
         parser.add_argument('-e', '--export', help='filename to export the results/report (default to stdout)',
                             type=argparse.FileType('w'), nargs='?', default=sys.stdout)
-        parser.add_argument('-b', '--batchname', type=str, help='Batch name (set of AAPB GUIDs) for the task')
+        # both store into `batchname` (a string or a list), which every
+        # evaluator passes to `ClamsAAPBEvaluationTask.__init__`
+        batch_group = parser.add_mutually_exclusive_group()
+        batch_group.add_argument('-b', '--batchname', type=str, help='Batch name (set of AAPB GUIDs) for the task')
+        batch_group.add_argument('--batchnames', dest='batchname', nargs='+', metavar='BATCHNAME',
+                                 help='Several batch names, whose GUIDs are evaluated together')
         parser.add_argument('--source-directory', nargs='?',
                             help='directory that contains original source files without annotations. Only use when information only in the source is needed for calculating evaluation metrics.',
                             default=None)
@@ -358,7 +370,8 @@ class ClamsAAPBEvaluationTask(ABC):
         """
         for guid in self.pairs:
             gold_f, pred_f = self.pairs[guid]
-            gold = self._read_gold(gold_f)
+            # a GUID from a batch may have no gold file in the gold directory
+            gold = self._read_gold(gold_f) if gold_f is not None else None
             if pred_f is not None:
                 try:
                     pred, new_gold = self._read_pred(pred_f, gold)
@@ -538,9 +551,10 @@ class ClamsAAPBEvaluationTask(ABC):
         report.write(f"\n## Evaluation method\n{inspect.cleandoc(self.__doc__)}\n")
 
         # Build batch name info with link to aapb-annotations
-        if self._batchname:
-            batch_url = f"https://github.com/clamsproject/aapb-annotations/tree/main/batches/{self._batchname}.txt"
-            batch_info = f"[{self._batchname}]({batch_url})"
+        if self._batchnames:
+            batch_info = ', '.join(
+                f"[{name}](https://github.com/clamsproject/aapb-annotations/tree/main/batches/{name}.txt)"
+                for name in self._batchnames)
         else:
             guids = sorted(self.pairs.keys())
             batch_info = f"unspecified (GUIDs: {', '.join(guids)})"
