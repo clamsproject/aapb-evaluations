@@ -195,7 +195,7 @@ if __name__ == "__main__":
     parser = ForcedAlignmentEvaluator.prep_argparser()
     args = parser.parse_args()
 
-    evaluator = ForcedAlignmentEvaluator(batchname=args.batchname, gold_loc=args.golds, pred_loc=args.preds)
+    evaluator = ForcedAlignmentEvaluator(batchname=args.batchname, guids=args.guids, gold_loc=args.golds, pred_loc=args.preds)
     evaluator.calculate_metrics(by_guid=True)
     report = evaluator.write_report()
     args.export.write(report.getvalue())

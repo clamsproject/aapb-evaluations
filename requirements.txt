@@ -1,5 +1,5 @@
 # basic clams libraries
-mmif-python==1.4.*
+mmif-python>=1.7.0
 clams-utils
 mmif-docloc-baapb
 requests
@@ -7,8 +7,10 @@ requests
 # data processing
 numpy
 pandas
-tabulate # could do pandas[output-formatting], but that also includes jinja
+# for pandas `to_markdown()` in reports
+tabulate
 scikit-learn
+scipy
 opencv-python
 
 # metrics

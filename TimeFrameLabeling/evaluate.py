@@ -433,6 +433,7 @@ if __name__ == "__main__":
 
     evaluator = TimeFrameLabelingEvaluator(
         batchname=args.batchname,
+        guids=args.guids,
         gold_loc=args.golds,
         pred_loc=args.preds,
         label_map=label_map,
