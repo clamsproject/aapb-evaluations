@@ -40,6 +40,11 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S")
 
 
+def debug(*texts):
+    for text in texts:
+        print(text)
+
+
 EVAL_OTHER_PREFIX = '_eval_other_'
 
 ANNOTATIONS_REPO = 'https://github.com/clamsproject/aapb-annotations'
@@ -95,7 +100,7 @@ class ClamsAAPBEvaluationTask(ABC):
             Path(inspect.getfile(self.__class__)).parent.name  # use the name of the directory as the name
         self.logger = logging.getLogger(self._taskname)
         self._batchname = batchname  # store batchname for report generation
-        self.pairs = {}  # guid: [gold, pred] pairs
+        self.pairs = {}              # guid: [gold, pred] pairs
         if batchname is not None:
             self._set_guids_from_batchname(batchname, aapb_ann_commit)
 
@@ -103,19 +108,13 @@ class ClamsAAPBEvaluationTask(ABC):
         self._gold_loc = gold_loc
         self._pred_loc = pred_loc
         self._get_gold_files(gold_loc)
-        #print('>>> read gold files')
         self._get_pred_files(pred_loc)
-        #print('>>> read pred files')
 
         # the primary workflow from the predictions summary
         self._wfsummary = self.validate_pred_mmifs(pred_loc)
-        #print('>>> created summary')
-        #print(self._wfsummary)
-        #print(json.dumps(self._wfsummary, indent=2))
         # variable to store scores for each guid, and overall scores under '*' key
         self._calculations = {}
         # a pandas.DataFrame with the results, populated from the calculations,
-        # currently done as the first step when writing the report
         self._results = None
         # decide if "side-by-side" view is needed (e.g., for visualization)
         self._do_sbs = kwargs.get('sbs', False)
@@ -215,6 +214,9 @@ class ClamsAAPBEvaluationTask(ABC):
             '-e', '--export', type=argparse.FileType('w'), nargs='?',
             default=sys.stdout,
             help='filename to export the results/report (default to stdout)')
+        parser.add_argument(
+            '--export-json', type=argparse.FileType('w'), nargs='?',
+            help='filename to export the results as a JSON object)')
         parser.add_argument(
             '-b', '--batchname', type=str,
             help='Batch name (set of AAPB GUIDs) for the task')
@@ -452,7 +454,6 @@ class ClamsAAPBEvaluationTask(ABC):
         data_pairs = self._read_data_pairs()
         if by_guid:
             for guid, gold, pred in data_pairs:
-                #print(f'[{guid}] {len(gold)} {pred}')
                 if gold is None:
                     self.logger.warning(
                         f"Skipping evaluation for {guid} due to missing gold data.")
@@ -468,7 +469,7 @@ class ClamsAAPBEvaluationTask(ABC):
                 else:
                     self._calculations[guid] = self._compare_pair(guid, gold, pred)
         else:
-            # This will fail since _compare_all() is not implemented.
+            # This will always fail since _compare_all() is not implemented.
             golds = []
             preds = []
             for guid, gold, pred in data_pairs:
@@ -477,7 +478,6 @@ class ClamsAAPBEvaluationTask(ABC):
                     preds.append(pred)
             # passing asterisk to indicate that the comparison is for all guids
             self._calculations['*'] = self._compare_all(golds, preds)
-
         self._finalize_results()
 
     @abstractmethod
@@ -563,58 +563,75 @@ class ClamsAAPBEvaluationTask(ABC):
         except Exception as e:
             return f'unknown ({e})'
 
-    def print_pairs(self):
+    def print_pairs(self, limit=5):
         """Debugging method."""
-        print()
+        print(f'\n>>> Printing the first {limit} gold-pred pairs')
+        count = 0
         for guid in sorted(self.pairs):
+            count += 1
+            if count > limit:
+                break
             print(f'[{guid}]')
             print(f'    {self.pairs[guid][0]}')
             print(f'    {self.pairs[guid][1]}')
-        print()
 
-    def save_results(self, directory=None):
-        """Currently for debugging, but eventually intended for writing evaluation
-        data to json files, which can then be used to display various kinds of
-        results to the shack. Could also be used as input to the report writing."""
+    def print_matching_pairs(self):
+        """Debugging method."""
+        print(f'\n>>> Printing matching gold-pred pairs ')
+        for guid in sorted(self.pairs):
+            if self.pairs[guid][0] is None or self.pairs[guid][1] is None:
+                continue
+            print(f'[{guid}]')
+            print(f'    {self.pairs[guid][0]}')
+            print(f'    {self.pairs[guid][1]}')
+
+    def save_results(self, directory: str|None = None):
+        """Writing evaluation data to json files and markdown files, which can
+        then be used to display various kinds of results."""
         directory = Path(os.getcwd() if directory is None else directory)
         with open(directory / 'eval-wfsummary.json', 'w') as fh:
             fh.write(json.dumps(self._wfsummary, indent=2))
         with open(directory / 'eval-calculations.json', 'w') as fh:
-            for guid, val in self._calculations.items():
-                fh.write(f'{guid}  -->  {val}\n')
+            fh.write(json.dumps(self._calculations, indent=2))
         with open(directory / 'eval-results.json', 'w') as fh:
-            fh.write(str(self._results))
-            #fh.write(json.dumps(self._results.to_dict(), indent=2))
+            fh.write(self.write_results())
         with open(directory / 'eval-report-long.md', 'w') as fh:
             fh.write(self.write_report().getvalue())
         with open(directory / 'eval-report-short.md', 'w') as fh:
             fh.write(self.write_short_report().getvalue())
 
+    def write_results(self) -> str:
+        """Return a string representing the result. If the result is a DataFrame then
+        the string will be the string dump of the JSON representation of the frame."""
+        if isinstance(self._results, str):
+            return self._results
+        elif isinstance(self._results, pd.DataFrame):
+            return self._results.to_json(indent=2)
+        else:
+            # TODO: maybe log a warning because this would be unexpected
+            return str(self._results)
+
 
     def write_report(self) -> io.StringIO:
         """
-        Create a Markdown report from evaluation results. Calls
-        ``_finalize_results()`` first, then renders a template that
-        includes: evaluation method (class docstring), data specs,
-        workflow specs, raw results, and optional sections.
+        Create a Markdown report from evaluation results. Renders a template that
+        includes: evaluation method (class docstring), data specs, workflow specs,
+        raw results, and optional sections.
 
-        The "Raw Results" format depends on the type of
-        ``self._results`` — see ``_finalize_results`` docstring.
+        The "Raw Results" format depends on the type of ``self._results`` — see
+        ``_finalize_results`` docstring.
 
-        When ``self._do_cf`` is truthy, appends a confusion matrix
-        via ``write_confusion_matrix()``. When ``self._do_sbs`` is
-        truthy, appends a side-by-side view via
-        ``write_side_by_side_view()``.
+        When ``self._do_cf`` is truthy, appends a confusion matrix via 
+        ``write_confusion_matrix()``. When ``self._do_sbs`` is truthy, appends a
+        side-by-side view via ``write_side_by_side_view()``.
 
-        If ``self.label_map`` is set, the mapping is included in the
-        "Data and Evaluation Specs" section. If ``self._eval_config``
-        (a dict) is set, each key-value pair is rendered as an
-        additional bullet in the same section.
+        If ``self.label_map`` is set, the mapping is included in the "Data and
+        Evaluation Specs" section. If ``self._eval_config`` (a dict) is set, each
+        key-value pair is rendered as an additional bullet in the same section.
 
         :return: Report contents.
         :rtype: io.StringIO
         """
-        #self._finalize_results()
         report = io.StringIO()
         report.write(f"# Evaluation Report for `{self.taskname}` task as of {datetime.datetime.now()}\n\n")
         report.write(f"## Evaluation method\n{inspect.cleandoc(self.__doc__)}\n")
@@ -711,22 +728,19 @@ class ClamsAAPBEvaluationTask(ABC):
         Create a Markdown report from evaluation results including data specs,
         workflow specs, raw results, and optional sections.
 
-        The "Raw Results" format depends on the type of
-        ``self._results`` — see ``_finalize_results`` docstring.
+        The "Raw Results" format depends on the type of ``self._results`` — see
+        ``_finalize_results`` docstring.
 
-        When ``self._do_cf`` is truthy, appends a confusion matrix
-        via ``write_confusion_matrix()``. When ``self._do_sbs`` is
-        truthy, appends a side-by-side view via
-        ``write_side_by_side_view()``.
+        When ``self._do_cf`` is truthy, appends a confusion matrix via
+        ``write_confusion_matrix()``. When ``self._do_sbs`` is truthy, appends a
+        side-by-side view via ``write_side_by_side_view()``.
 
-        If ``self.label_map`` is set, the mapping is included in the
-        "Data and Evaluation Specs" section. If ``self._eval_config``
-        (a dict) is set, each key-value pair is rendered as an
-        additional bullet in the same section.
+        If ``self.label_map`` is set, the mapping is included in the "Data and
+        Evaluation Specs" section. If ``self._eval_config`` (a dict) is set, each
+        key-value pair is rendered as an additional bullet in the same section.
 
-        This is meant to be used in the ClamShack which displays the report
-        using the markdown in the rich module, which benefits from a simpler
-        markdown.
+        This is meant to be used in the ClamShack which displays the report using
+        the markdown in the rich module, which benefits from a simpler markdown.
 
         :return: Report contents.
         :rtype: io.StringIO
