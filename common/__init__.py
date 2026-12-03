@@ -232,9 +232,6 @@ class ClamsAAPBEvaluationTask(ABC):
         parser.add_argument(
             '--export-json', type=argparse.FileType('w'), nargs='?',
             help='filename to export the results as a JSON object)')
-        parser.add_argument(
-            '-b', '--batchname', type=str,
-            help='Batch name (set of AAPB GUIDs) for the task')
         # both store into `batchname` (a string or a list), which every
         # evaluator passes to `ClamsAAPBEvaluationTask.__init__`
         batch_group = parser.add_mutually_exclusive_group()
@@ -621,10 +618,12 @@ class ClamsAAPBEvaluationTask(ABC):
             fh.write(json.dumps(self._calculations, indent=2))
         with open(directory / 'eval-results.json', 'w') as fh:
             fh.write(self.write_results())
-        with open(directory / 'eval-report-long.md', 'w') as fh:
+        with open(directory / 'eval-report.md', 'w') as fh:
             fh.write(self.write_report().getvalue())
-        with open(directory / 'eval-report-short.md', 'w') as fh:
-            fh.write(self.write_short_report().getvalue())
+        # NOTE: commented out because the code relies on self._batchname, which
+        # after the changes in 51-ocr-eval-origins is not available anymore.
+        # with open(directory / 'eval-report-short.md', 'w') as fh:
+        #     fh.write(self.write_short_report().getvalue())
 
     def write_results(self) -> str:
         """Return a string representing the result. If the result is a DataFrame then
