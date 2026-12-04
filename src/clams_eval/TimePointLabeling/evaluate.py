@@ -7,9 +7,9 @@ import pandas as pd
 from mmif import Mmif, AnnotationTypes
 from mmif.utils import timeunit_helper as tuh
 
-from common import ClamsAAPBEvaluationTask
-from common.helpers import match_nearest_points
-from common.metrics import \
+from clams_eval.common import ClamsAAPBEvaluationTask
+from clams_eval.common.helpers import match_nearest_points
+from clams_eval.common.metrics import \
     (precision_recall_fscore, MACRO_AVG_PRECISION, MACRO_AVG_RECALL, MACRO_AVG_F1)
 
 

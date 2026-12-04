@@ -30,14 +30,6 @@ dependencies = [
 
 #[project.scripts]
 
-[tool.setuptools.packages.find]
-where = [""]
-include = [
-    "common", "TimePointLabeling", "TimeFrameLabeling",
-    "AutomaticSpeechRecognition","ForcedAlignment", "KeyedInformationExtraction",
-    "NamedEntityGrounding", "NamedEntityRecognition", "TextRecognition" ]
-namespaces = false
-
 [project.urls]
 homepage = "https://clams.ai"
 source = "https://github.com/clamsproject/aapb-evaluations"

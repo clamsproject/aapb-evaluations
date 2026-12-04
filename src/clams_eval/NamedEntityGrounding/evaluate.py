@@ -22,8 +22,8 @@ from mmif.serialize import Mmif
 import os
 import pandas as pd
 
-import goldretriever
-from nel import NamedEntityLink
+from clams_eval.NamedEntityGrounding import goldretriever
+from clams_eval.NamedEntityGrounding.nel import NamedEntityLink
 
 
 def match_files(test_dir, gold_dir) -> list:

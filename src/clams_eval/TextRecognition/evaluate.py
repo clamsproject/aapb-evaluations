@@ -12,9 +12,9 @@ import pandas as pd
 from mmif import AnnotationTypes, DocumentTypes, Mmif
 from mmif.utils import timeunit_helper as tuh
 
-from common import ClamsAAPBEvaluationTask
-from common.helpers import find_range_index, pair_intervals
-from common.metrics import cer, map_keys, picer_counts
+from clams_eval.common import ClamsAAPBEvaluationTask
+from clams_eval.common.helpers import find_range_index, pair_intervals
+from clams_eval.common.metrics import cer, map_keys, picer_counts
 
 
 class TextRecognitionEvaluator(ClamsAAPBEvaluationTask):

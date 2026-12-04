@@ -5,8 +5,8 @@ import pandas as pd
 from clams_utils.aapb import newshour_transcript_cleanup
 from mmif import Mmif, DocumentTypes
 
-from common import ClamsAAPBEvaluationTask
-from common.metrics import wer
+from clams_eval.common import ClamsAAPBEvaluationTask
+from clams_eval.common.metrics import wer
 
 # constant:
 ## note that this repository is a private one and the files are not available to the public (due to IP concerns)
