@@ -3,14 +3,14 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "clams-evaluation-mv"
-version = "0.1.0.rc2"
+name = "clams-evaluation"
+version = "0.1.0"
 description = "Run evaluations on CLAMS output."
 readme = "docs/pypi-readme.md"
 requires-python = ">=3.12"
 dependencies = [
     "mmif-python==1.4.*",
-    "clams-utils==260131",  # to be updated asap for goldretriever
+    "clams-utils==261210",
     "mmif-docloc-baapb",
     "requests",
     "numpy",
