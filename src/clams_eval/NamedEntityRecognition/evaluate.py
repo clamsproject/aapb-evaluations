@@ -5,8 +5,8 @@ from clams_utils.aapb import guidhandler
 from lapps.discriminators import Uri
 from mmif.serialize import Mmif
 
-from common import ClamsAAPBEvaluationTask
-from common.metrics import classification_report
+from clams_eval.common import ClamsAAPBEvaluationTask
+from clams_eval.common.metrics import classification_report
 
 """
 Note that this evaluation script is using Brat `.ann` files as gold data, 

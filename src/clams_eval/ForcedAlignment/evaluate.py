@@ -10,7 +10,7 @@ from mmif.vocabulary import AnnotationTypes
 from pyannote.core import Segment, Annotation
 from pyannote.metrics.diarization import DiarizationErrorRate
 
-from common import ClamsAAPBEvaluationTask
+from clams_eval.common import ClamsAAPBEvaluationTask
 
 
 class ForcedAlignmentEvaluator(ClamsAAPBEvaluationTask):

@@ -7,14 +7,17 @@ import pandas as pd
 from mmif import Mmif, AnnotationTypes
 from mmif.utils import timeunit_helper as tuh
 
-from common import ClamsAAPBEvaluationTask
-from common.metrics import MACRO_AVG_PRECISION, MACRO_AVG_RECALL, MACRO_AVG_F1
+from clams_eval.common import ClamsAAPBEvaluationTask
+from clams_eval.common.metrics import MACRO_AVG_PRECISION, MACRO_AVG_RECALL, MACRO_AVG_F1
 
 # column name in the confusion matrix for scored time without a prediction
 NO_PRED = '(none)'
 
 # (start_ms, end_ms, label)
 Segment = Tuple[int, int, str]
+
+
+DEBUG = False
 
 
 class TimeFrameLabelingEvaluator(ClamsAAPBEvaluationTask):
@@ -58,6 +61,7 @@ class TimeFrameLabelingEvaluator(ClamsAAPBEvaluationTask):
     """
 
     def __init__(self, batchname: str, **kwargs):
+        _debug_init(batchname, kwargs)
         self.label_map = kwargs.get('label_map', None)
         self.default_label = kwargs.get('default_label', '-')
         self.resolution = kwargs.get('resolution', 10)
@@ -90,8 +94,7 @@ class TimeFrameLabelingEvaluator(ClamsAAPBEvaluationTask):
             self._labels.append(label)
         return self._label_ids[label]
 
-    def _read_gold(self, gold_file: Union[str, Path],
-                   **kwargs) -> List[Segment]:
+    def _read_gold(self, gold_file: Union[str, Path], **kwargs) -> List[Segment]:
         """
         Read gold CSV file and return the gold segments.
 
@@ -125,6 +128,7 @@ class TimeFrameLabelingEvaluator(ClamsAAPBEvaluationTask):
             start, end = (int(tuh.convert(row[col], 'iso', 'milliseconds', 1))
                           for col in ('start', 'end'))
             segments.append((start, end, self._map_label(row[label_col])))
+        #_debug_golds(gold_file, segments)
         return sorted(segments)
 
     def _select_view(self, pred_mmif: Mmif, pred_file: Union[str, Path]):
@@ -263,8 +267,7 @@ class TimeFrameLabelingEvaluator(ClamsAAPBEvaluationTask):
         metrics_dict['Total_GoldSec'] = total / 1000
         return metrics_dict
 
-    def _compare_pair(self, guid: str, gold: Any,
-                      pred: Any) -> Union[dict, bool]:
+    def _compare_pair(self, guid: str, gold: Any, pred: Any) -> Union[dict, bool]:
         """
         Calculate evaluation metrics for a single document.
 
@@ -282,7 +285,6 @@ class TimeFrameLabelingEvaluator(ClamsAAPBEvaluationTask):
         n_points = -(-last_end // self.resolution)
         gold_ids = self._rasterize(gold, n_points, guid, 'gold')
         pred_ids = self._rasterize(pred, n_points, guid, 'pred')
-
         # count (gold, pred) label pairs over the scored points
         scored = gold_ids >= 0
         n_labels = len(self._labels) + 1  # +1 for "no prediction"
@@ -390,7 +392,24 @@ class TimeFrameLabelingEvaluator(ClamsAAPBEvaluationTask):
             "Side-by-side view not implemented for TimeFrameLabeling")
 
 
+def _debug_init(batchname: str, kwargs):
+    if DEBUG:
+        print('\n>>> Running TimeFrameLabelingEvaluator\n')
+        print(f'    batchname        =  {batchname}')
+        for arg, val in kwargs.items():
+            print(f'    {arg:15s}  =  {val}')
+        print()
+
+
+def _debug_golds(gold_file, segments):
+    if DEBUG:
+        print(type(gold_file), gold_file)
+        print(segments[0])
+
+
+
 if __name__ == "__main__":
+
     parser = TimeFrameLabelingEvaluator.prep_argparser()
     parser.add_argument(
         '--resolution',
@@ -426,3 +445,6 @@ if __name__ == "__main__":
     evaluator.calculate_metrics(by_guid=True)
     report = evaluator.write_report()
     args.export.write(report.getvalue())
+    results = evaluator.write_results()
+    if args.export_json is not None:
+        args.export_json.write(results)
